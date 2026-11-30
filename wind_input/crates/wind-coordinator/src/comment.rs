@@ -1521,6 +1521,11 @@ impl crate::coordinator::Coordinator {
         reverse: &wind_reverse::ReverseLookup,
         dict_schema: &str,
     ) -> StyledText {
+        if c.comment.starts_with("AI:") || c.comment.starts_with("AI·") {
+            let mut st = StyledText::new();
+            st.push(&c.comment, &SpanStyle::default());
+            return st;
+        }
         tpl.render_whole(max_chars, &|name, arg| {
             self.eval_var(name, arg, c, reverse, dict_schema)
         })
@@ -1536,6 +1541,11 @@ impl crate::coordinator::Coordinator {
         reverse: &wind_reverse::ReverseLookup,
         dict_schema: &str,
     ) -> (StyledText, StyledText) {
+        if c.comment.starts_with("AI:") || c.comment.starts_with("AI·") {
+            let mut st = StyledText::new();
+            st.push(&c.comment, &SpanStyle::default());
+            return (StyledText::default(), st);
+        }
         tpl.render_split(max_chars, &|name, arg| {
             self.eval_var(name, arg, c, reverse, dict_schema)
         })

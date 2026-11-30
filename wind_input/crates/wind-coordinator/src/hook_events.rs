@@ -200,6 +200,24 @@ impl Coordinator {
 
     /// 按键路径的出口：按键事件 + 本键带出的上屏。
     pub(crate) fn hook_after_key(&self, data: &KeyEventData, action: &KeyAction) {
+        // 本地 AI 上下文同步：独立于第三方扩展授权，同样遵守密码框屏蔽。
+        if crate::ai_local::enabled() {
+            let text = committed_text(action);
+            if !text.is_empty() {
+                let (password, _) = self.hook_focus();
+                if !password {
+                    crate::ai_local::notify_commit(text);
+                }
+            } else if data.event_type == EVENT_KEY_DOWN
+                && data.key_code == 0x0D
+                && matches!(action, KeyAction::PassThrough | KeyAction::NotHandled)
+            {
+                let (password, _) = self.hook_focus();
+                if !password {
+                    crate::ai_local::notify_commit("\n");
+                }
+            }
+        }
         let grants = self.hook.grants();
         if grants.is_empty() {
             return;
@@ -251,7 +269,16 @@ impl Coordinator {
 
     /// 不经按键路径的上屏（命令、鼠标点选、配对符号）。
     pub(crate) fn hook_commit(&self, text: &str, source: &str) {
-        if text.is_empty() || !self.hook.wants(Tier::Commit) {
+        if text.is_empty() {
+            return;
+        }
+        if crate::ai_local::enabled() {
+            let (password, _) = self.hook_focus();
+            if !password {
+                crate::ai_local::notify_commit(text);
+            }
+        }
+        if !self.hook.wants(Tier::Commit) {
             return;
         }
         let (password, app) = self.hook_focus();

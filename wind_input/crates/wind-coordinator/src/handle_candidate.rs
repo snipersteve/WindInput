@@ -1952,6 +1952,8 @@ impl Coordinator {
                 crate::english_candidates::dedup_by_text(&mut candidates);
             }
         }
+        // ── 本地端侧 AI 增强（严守五笔单字确定性边界）────────────────────
+        self.apply_local_ai(&state.input_buffer, wildcard_pattern.is_some(), &mut candidates);
         // ── Emoji 扩展：钉在所有加工之后 ────────────────────────────────
         // 理由见 `apply_emoji_suggestions`：放进过滤链里它会被静默滤光。
         self.apply_emoji_suggestions(&mut candidates);
@@ -2196,10 +2198,170 @@ impl Coordinator {
     /// 被滤集直接丢弃、不留 `FilterOutcome`：刻意不给「翻到底还能翻出词」的出路，
     /// 与用户开单字的意图相反，要看词就关掉它。
     pub(crate) fn apply_single_char(&self, state: &State, candidates: &mut Vec<Candidate>) {
+        // 混输方案下（无热键临时强制覆盖时）按候选来源分别适用码表与拼音的单字开关：
+        // 允许「五笔纯单字 + 拼音出词组/整句」原生共存。
+        if self.engine_mgr.current_engine_type() == Some(wind_engine::EngineType::Mixed)
+            && state.single_char_override.is_none()
+        {
+            let ct_single = self.engine_mgr.codetable_settings().single_char;
+            let py_single = self.engine_mgr.pinyin_settings().single_char;
+            if !ct_single && !py_single {
+                return;
+            }
+            candidates.retain(|c| match c.source {
+                CandidateSource::CodeTable if ct_single => wind_candidate::single_char_admits(c),
+                CandidateSource::Pinyin if py_single => wind_candidate::single_char_admits(c),
+                _ => true,
+            });
+            return;
+        }
         if !self.effective_single_char(state) {
             return; // 热路径短路：绝大多数用户不开它，省掉逐候选的字素簇切分
         }
         candidates.retain(wind_candidate::single_char_admits);
+    }
+
+    /// 本地端侧 AI 候选增强（严守五笔单字确定性边界）：
+    /// 1. `zv<描述>vv`：语义/偏旁反查（附带 86 五笔编码注释）；
+    /// 2. 跨五笔上下文 AI 拼音重排（仅在无精确五笔码表命中时重排前 6 条拼音候选）；
+    /// 3. 五笔空码单字容错救场（仅在 3~4 码无精确五笔且无吃满整串的拼音词时触发）。
+    fn apply_local_ai(
+        &self,
+        input: &str,
+        is_wildcard: bool,
+        candidates: &mut Vec<Candidate>,
+    ) {
+        if !crate::ai_local::enabled() || input.is_empty() {
+            return;
+        }
+
+        // 1. `zv<描述>vv` 语义/偏旁反查
+        if let Some(body) = input.strip_prefix("zv") {
+            candidates.clear();
+            if body.len() >= 3
+                && let Some(query) = body.strip_suffix("vv")
+                && !query.is_empty()
+            {
+                let items = crate::ai_local::semantic_lookup(query, 2200);
+                if items.is_empty() {
+                    candidates.push(Candidate {
+                        text: String::new(),
+                        comment: "AI·反查未连接或无结果".to_string(),
+                        is_common: true,
+                        consumed_length: input.len(),
+                        source: CandidateSource::None,
+                        ..Default::default()
+                    });
+                } else {
+                    for it in items {
+                        let comment = match it.wubi {
+                            Some(w) if !w.is_empty() => format!("AI·{w}"),
+                            _ => "AI·反查".to_string(),
+                        };
+                        candidates.push(Candidate {
+                            text: it.text,
+                            comment,
+                            is_common: true,
+                            consumed_length: input.len(),
+                            source: CandidateSource::None,
+                            ..Default::default()
+                        });
+                    }
+                }
+            } else {
+                candidates.push(Candidate {
+                    text: String::new(),
+                    comment: if body.is_empty() {
+                        "AI·输拼音描述后敲 vv 触发".to_string()
+                    } else {
+                        format!("AI·[{body}] 敲 vv 触发")
+                    },
+                    is_common: true,
+                    consumed_length: input.len(),
+                    source: CandidateSource::None,
+                    ..Default::default()
+                });
+            }
+            return;
+        }
+
+        if is_wildcard {
+            return;
+        }
+
+        // 绝对红线：存在精确匹配的五笔单字/码表候选时，五笔排序纹丝不动。
+        let has_exact_codetable = candidates
+            .iter()
+            .any(|c| c.source == CandidateSource::CodeTable && c.is_exact_code);
+        if has_exact_codetable {
+            return;
+        }
+
+        // 2. 跨五笔上下文 AI 拼音混输重排（仅重排连续的前 K 条拼音候选）
+        if input.len() >= 2 {
+            let py_indices: Vec<usize> = candidates
+                .iter()
+                .enumerate()
+                .filter(|(_, c)| c.source == CandidateSource::Pinyin)
+                .take(6)
+                .map(|(i, _)| i)
+                .collect();
+            if py_indices.len() >= 2 {
+                let texts: Vec<String> = py_indices
+                    .iter()
+                    .map(|&i| candidates[i].text.clone())
+                    .collect();
+                if let Some(order) = crate::ai_local::rerank_pinyin(&texts, 110) {
+                    let orig: Vec<Candidate> =
+                        py_indices.iter().map(|&i| candidates[i].clone()).collect();
+                    let mut used = vec![false; orig.len()];
+                    let mut reordered: Vec<Candidate> = Vec::with_capacity(orig.len());
+                    for idx in order {
+                        if idx < orig.len() && !used[idx] {
+                            used[idx] = true;
+                            reordered.push(orig[idx].clone());
+                        }
+                    }
+                    for (i, was_used) in used.into_iter().enumerate() {
+                        if !was_used {
+                            reordered.push(orig[i].clone());
+                        }
+                    }
+                    for (slot, cand) in py_indices.into_iter().zip(reordered) {
+                        candidates[slot] = cand;
+                    }
+                }
+            }
+        }
+
+        // 3. 五笔空码单字容错救场（3~4 码 a-y，无精确五笔且无吃满整串的拼音候选）
+        let is_codetable_schema = self.engine_mgr.active_full_code_length() > 0;
+        if is_codetable_schema
+            && (3..=4).contains(&input.len())
+            && input.bytes().all(|b| (b'a'..=b'y').contains(&b))
+            && !clear_blocked_by_candidates(candidates, input.len())
+        {
+            let rescued = crate::ai_local::rescue_wubi(input, 4, 110);
+            if !rescued.is_empty() {
+                let mut ai_cands: Vec<Candidate> = Vec::with_capacity(rescued.len());
+                for it in rescued {
+                    if !it.text.is_empty() {
+                        ai_cands.push(Candidate {
+                            text: it.text,
+                            comment: format!("AI:{}·{}", it.code, it.reason),
+                            is_common: true,
+                            consumed_length: input.len(),
+                            source: CandidateSource::None,
+                            ..Default::default()
+                        });
+                    }
+                }
+                if !ai_cands.is_empty() {
+                    ai_cands.extend(std::mem::take(candidates));
+                    *candidates = ai_cands;
+                }
+            }
+        }
     }
 
     /// 按当前检索范围过滤候选（`is_common` 由 `mark_common` 提前填好）。

@@ -33,6 +33,8 @@ fn main() {
     // 不够：主题加载链上 serde 访问器每层都是数百 KiB 的帧，曾因此栈溢出、服务循环崩溃。
     if std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {
         println!("cargo:rustc-link-arg-bins=/STACK:8388608");
+    } else {
+        println!("cargo:rustc-link-arg-bins=--stack=8388608");
     }
 
     // 图标资源（仅 Windows）。

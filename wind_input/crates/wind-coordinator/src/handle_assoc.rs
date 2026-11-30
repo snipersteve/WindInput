@@ -647,7 +647,35 @@ impl Coordinator {
         // 前文末尾就是它，去掉才接得上整词。
         let preceding = self.preceding_text();
         let preceding = preceding.strip_suffix(on_screen).unwrap_or(&preceding);
-        let hits = self.assoc_hits(&cfg, preceding, text, self.assoc_char_wise());
+        let mut hits = self.assoc_hits(&cfg, preceding, text, self.assoc_char_wise());
+
+        // 本地端侧 AI 上下文续写：仅在智能联想档启用，把结合前 200 字上下文预测出的
+        // 自然续写短语置顶到原生联想窗（自动去重、离线零延迟降级）。
+        let mut ai_texts: std::collections::HashSet<String> = std::collections::HashSet::new();
+        if cfg.kind == AssocKind::Smart && crate::ai_local::enabled() {
+            let ai_items = crate::ai_local::predict_next(text, 3, 75);
+            if !ai_items.is_empty() {
+                let mut merged: Vec<AssocHit> = Vec::with_capacity(ai_items.len() + hits.len());
+                for (i, item) in ai_items.into_iter().enumerate() {
+                    if !item.text.is_empty() && ai_texts.insert(item.text.clone()) {
+                        merged.push(AssocHit {
+                            text: item.text,
+                            commit: None,
+                            source: AssocSource::Bigram,
+                            score: 100_000 - i as i64,
+                        });
+                    }
+                }
+                for h in hits {
+                    let eff = h.commit.as_deref().unwrap_or(&h.text);
+                    if !ai_texts.contains(&h.text) && !ai_texts.contains(eff) {
+                        merged.push(h);
+                    }
+                }
+                merged.truncate(cfg.max_count);
+                hits = merged;
+            }
+        }
         if hits.is_empty() {
             return false;
         }
@@ -657,13 +685,21 @@ impl Coordinator {
         // 填进 `candidates` 而不是另建一份列表（见模块文档）。
         state.candidates = hits
             .into_iter()
-            .map(|h| Candidate {
-                // 显示整词，上屏可能只补剩余部分（词语联想）。
-                commit_override: h.commit.filter(|c| *c != h.text),
-                text: h.text,
-                // 唯一的身份标记：以输入码为 key 的加工据此跳过。
-                source: CandidateSource::Assoc,
-                ..Default::default()
+            .map(|h| {
+                let is_ai = ai_texts.contains(&h.text);
+                Candidate {
+                    // 显示整词，上屏可能只补剩余部分（词语联想）。
+                    commit_override: h.commit.filter(|c| *c != h.text),
+                    comment: if is_ai {
+                        "AI·续写".to_string()
+                    } else {
+                        String::new()
+                    },
+                    text: h.text,
+                    // 唯一的身份标记：以输入码为 key 的加工据此跳过。
+                    source: CandidateSource::Assoc,
+                    ..Default::default()
+                }
             })
             .collect();
         self.reset_candidate_view(state);
