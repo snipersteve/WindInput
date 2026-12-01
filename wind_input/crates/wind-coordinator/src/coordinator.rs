@@ -6074,17 +6074,26 @@ impl Coordinator {
                 }
             } else if !engine_top.is_empty() {
                 // 多级溢出：引擎码表纯文本顶码（码表无字则 engine_top 空 → 放弃顶码，
-                // 落到下方正常候选刷新继续组合）。此路来自引擎码表查询，确为码表来源。
-                return self.commit_top_text(
-                    state,
-                    &prefix,
-                    engine_top,
-                    None,
-                    None, // 引擎码表纯文本，无候选对象可承载变体覆盖
-                    &remainder,
-                    CandidateSource::CodeTable,
-                    None, // 同上：纯文本没有候选实体，无从是草稿
-                );
+                // 落到下方正常候选刷新继续组合）。若当前处于常用字过滤（General）且引擎原始顶出字
+                // 本身是生僻字（例如 `anytls` 溢出时前 4 码 `anyt` 为生僻字 `戉`），不得绕过过滤顶上屏。
+                let blocked_by_general = state.filter_mode == wind_candidate::FilterMode::General
+                    && {
+                        let cc = self.common_chars.read().unwrap_or_else(|e| e.into_inner());
+                        let cs = self.engine_mgr.charsets();
+                        !cc.is_empty() && !cc.is_string_common(&engine_top, &cs)
+                    };
+                if !blocked_by_general {
+                    return self.commit_top_text(
+                        state,
+                        &prefix,
+                        engine_top,
+                        None,
+                        None, // 引擎码表纯文本，无候选对象可承载变体覆盖
+                        &remainder,
+                        CandidateSource::CodeTable,
+                        None, // 同上：纯文本没有候选实体，无从是草稿
+                    );
+                }
             }
         }
 

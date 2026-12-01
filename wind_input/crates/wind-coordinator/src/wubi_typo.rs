@@ -315,6 +315,7 @@ pub(crate) fn rescue_empty_code(
     preceding: &str,
     data_dir: Option<&Path>,
     grammar_model: Option<&str>,
+    common_only: bool,
     is_common_fn: impl Fn(&str) -> bool,
     limit: usize,
 ) -> Vec<Candidate> {
@@ -355,21 +356,30 @@ pub(crate) fn rescue_empty_code(
 
     let mut best_by_char: HashMap<String, ScoredRescue> = HashMap::new();
 
-    let eval_variants = |variants: &[CodeVariant], best_by_char: &mut HashMap<String, ScoredRescue>| {
-        for v in variants {
-            let res = engine_mgr.convert_with(codetable_schema, &v.code, 6);
-            let mut rank = 0usize;
-            for c in res.candidates {
-                if c.source != CandidateSource::CodeTable || !c.is_exact_code {
-                    continue;
-                }
-                let mut ch_it = c.text.chars();
-                let Some(ch) = ch_it.next() else { continue };
-                if ch_it.next().is_some() || !is_cjk_char(ch) {
-                    continue;
-                }
+    let eval_variants =
+        |variants: &[CodeVariant],
+         best_by_char: &mut HashMap<String, ScoredRescue>,
+         only_new: bool| {
+            for v in variants {
+                let res = engine_mgr.convert_with(codetable_schema, &v.code, 6);
+                let mut rank = 0usize;
+                for c in res.candidates {
+                    if c.source != CandidateSource::CodeTable || !c.is_exact_code {
+                        continue;
+                    }
+                    let mut ch_it = c.text.chars();
+                    let Some(ch) = ch_it.next() else { continue };
+                    if ch_it.next().is_some() || !is_cjk_char(ch) {
+                        continue;
+                    }
+                    if only_new && best_by_char.contains_key(&c.text) {
+                        continue;
+                    }
 
                 let common = is_common_fn(&c.text);
+                if common_only && !common {
+                    continue;
+                }
                 let common_bonus = if common { 2.0 } else { -3.5 };
                 let freq_score = (c.weight.max(1) as f64).ln() * 0.65;
 
@@ -434,12 +444,12 @@ pub(crate) fn rescue_empty_code(
 
     // 先跑高频误触（邻键 + 换位 + 识别码）
     let primary_variants = generate_code_variants(input, false);
-    eval_variants(&primary_variants, &mut best_by_char);
+    eval_variants(&primary_variants, &mut best_by_char, false);
 
-    // 若不足 3 个候选，再补充多码/漏码兜底
+    // 若不足 3 个候选，再补充多码/漏码兜底（仅补新字，不覆盖首轮已命中字的高优先级错因）
     if best_by_char.len() < 3 {
         let extra_variants = generate_code_variants(input, true);
-        eval_variants(&extra_variants, &mut best_by_char);
+        eval_variants(&extra_variants, &mut best_by_char, true);
     }
 
     if best_by_char.is_empty() {
@@ -538,6 +548,7 @@ mod tests {
                 ctx,
                 Some(data_dir),
                 Some("wanxiang-lts-zh-hans.gram"),
+                true,
                 is_common,
                 5,
             );
@@ -551,11 +562,87 @@ mod tests {
                 !cands.is_empty(),
                 "expected rescue candidates for {bad}, got empty"
             );
+            assert!(
+                cands.iter().all(|c| is_common(&c.text)),
+                "common_only=true must not return rare chars: {summary:?}"
+            );
             assert_eq!(
                 cands[0].text, exp_char,
                 "expected top1={exp_char}({exp_code}) for {bad}, got {summary:?}"
             );
             assert!(cands[0].comment.contains(exp_code));
+        }
+
+        // Regression: under common_only=true, typing `anyt` must NOT rescue rare char `戉`
+        let anyt = rescue_empty_code(
+            &mgr,
+            "wubi86",
+            "anyt",
+            "",
+            Some(data_dir),
+            Some("wanxiang-lts-zh-hans.gram"),
+            true,
+            is_common,
+            5,
+        );
+        assert!(
+            anyt.iter().all(|c| c.text != "戉" && is_common(&c.text)),
+            "anyt must not surface rare char 戉 under common_only=true, got {:?}",
+            anyt.iter().map(|c| &c.text).collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn e2e_anytls_never_surfaces_rare_char_under_general_mode() {
+        use crate::coordinator::Coordinator;
+        use wind_bridge::handler::{KeyAction, KeyEventData, MessageHandler};
+        use wind_ipc::protocol::EVENT_KEY_DOWN;
+
+        let data_dir = Path::new(r"C:\Program Files\WindInput\data");
+        if !data_dir.is_dir() {
+            return;
+        }
+        let mut cfg = wind_config::Config::default();
+        cfg.schema.available = vec!["wubi86_pinyin".into()];
+        cfg.schema.active = "wubi86_pinyin".into();
+        cfg.input.default.chinese_mode = true;
+        cfg.input.filter_mode = "general".into();
+        cfg.input.rare_phrase = "filter".into();
+        cfg.schema.codetable.single_char = true;
+        cfg.schema.pinyin.single_char = false;
+
+        let coord = Coordinator::new_headless(cfg, Some(data_dir));
+        for ch in ['a', 'n', 'y', 't', 'l', 's'] {
+            let vk = ch.to_ascii_uppercase() as u32;
+            let ev = KeyEventData {
+                key_code: vk,
+                scan_code: 0,
+                modifiers: 0,
+                event_type: EVENT_KEY_DOWN,
+                toggles: 0,
+                event_seq: 0,
+                prev_char: 0,
+                seq_char: 0,
+            };
+            let act = coord.handle_key_event(&ev);
+            let st = coord.state.lock().unwrap();
+            let cands: Vec<String> = st
+                .candidates
+                .iter()
+                .take(8)
+                .map(|c| format!("{}({})", c.text, c.comment))
+                .collect();
+            eprintln!("key='{ch}' buf='{}' act={act:?} cands={cands:?}", st.input_buffer);
+            assert!(
+                st.candidates.iter().all(|c| c.text != "戉"),
+                "rare char 戉 appeared in candidates at key '{ch}': {cands:?}"
+            );
+            if let KeyAction::InsertText { ref text, .. } = act {
+                assert!(
+                    !text.contains('戉'),
+                    "rare char 戉 was committed at key '{ch}': {act:?}"
+                );
+            }
         }
     }
 }

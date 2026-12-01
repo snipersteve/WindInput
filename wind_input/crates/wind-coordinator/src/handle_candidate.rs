@@ -1953,7 +1953,12 @@ impl Coordinator {
             }
         }
         // ── 本地端侧 AI 增强（严守五笔单字确定性边界）────────────────────
-        self.apply_local_ai(&state.input_buffer, wildcard_pattern.is_some(), &mut candidates);
+        self.apply_local_ai(
+            &state.input_buffer,
+            wildcard_pattern.is_some(),
+            state.filter_mode == wind_candidate::FilterMode::General,
+            &mut candidates,
+        );
         // ── Emoji 扩展：钉在所有加工之后 ────────────────────────────────
         // 理由见 `apply_emoji_suggestions`：放进过滤链里它会被静默滤光。
         self.apply_emoji_suggestions(&mut candidates);
@@ -2230,6 +2235,7 @@ impl Coordinator {
         &self,
         input: &str,
         is_wildcard: bool,
+        common_only: bool,
         candidates: &mut Vec<Candidate>,
     ) {
         if input.is_empty() {
@@ -2382,6 +2388,7 @@ impl Coordinator {
                     &preceding,
                     data_dir.as_deref(),
                     Some(gram_model.as_str()),
+                    common_only,
                     |text| cc_empty || cc.is_string_common(text, &cs),
                     5,
                 );
