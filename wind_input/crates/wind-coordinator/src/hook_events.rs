@@ -200,21 +200,37 @@ impl Coordinator {
 
     /// 按键路径的出口：按键事件 + 本键带出的上屏。
     pub(crate) fn hook_after_key(&self, data: &KeyEventData, action: &KeyAction) {
-        // 本地 AI 上下文同步：独立于第三方扩展授权，同样遵守密码框屏蔽。
-        if crate::ai_local::enabled() {
+        // 桌面端实时追踪光标前文（含退格回删与换行/方向键清空，且严格遵守密码框脱敏），
+        // 供纯内置五笔空码纠错的语法搭配打分使用；移动端自有 `note_host_edits`，不重复维护。
+        if self.profile.config_overlay != wind_config::ConfigOverlay::Mobile {
             let text = committed_text(action);
             if !text.is_empty() {
                 let (password, _) = self.hook_focus();
                 if !password {
-                    crate::ai_local::notify_commit(text);
+                    self.note_host_edits(&[wind_host::EditOp::Commit(text.to_string())]);
+                    if crate::ai_local::enabled() {
+                        crate::ai_local::notify_commit(text);
+                    }
                 }
             } else if data.event_type == EVENT_KEY_DOWN
-                && data.key_code == 0x0D
                 && matches!(action, KeyAction::PassThrough | KeyAction::NotHandled)
             {
-                let (password, _) = self.hook_focus();
-                if !password {
-                    crate::ai_local::notify_commit("\n");
+                match data.key_code {
+                    // VK_BACK: 同步回删前文末尾 1 字，避免删掉的错字污染上下文
+                    0x08 => {
+                        self.note_host_edits(&[wind_host::EditOp::DeleteBackward { count: 1 }]);
+                    }
+                    // VK_RETURN / End / Home / Left / Up / Right / Down / Delete: 光标位移或分段
+                    0x0D | 0x23..=0x28 | 0x2E => {
+                        self.set_preceding_text("");
+                        if data.key_code == 0x0D && crate::ai_local::enabled() {
+                            let (password, _) = self.hook_focus();
+                            if !password {
+                                crate::ai_local::notify_commit("\n");
+                            }
+                        }
+                    }
+                    _ => {}
                 }
             }
         }
@@ -272,10 +288,13 @@ impl Coordinator {
         if text.is_empty() {
             return;
         }
-        if crate::ai_local::enabled() {
+        if self.profile.config_overlay != wind_config::ConfigOverlay::Mobile {
             let (password, _) = self.hook_focus();
             if !password {
-                crate::ai_local::notify_commit(text);
+                self.note_host_edits(&[wind_host::EditOp::Commit(text.to_string())]);
+                if crate::ai_local::enabled() {
+                    crate::ai_local::notify_commit(text);
+                }
             }
         }
         if !self.hook.wants(Tier::Commit) {

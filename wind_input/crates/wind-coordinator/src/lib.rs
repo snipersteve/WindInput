@@ -4,6 +4,7 @@
 
 pub(crate) mod ai_local;
 pub(crate) mod auto_spacing;
+pub(crate) mod wubi_typo;
 pub(crate) mod aux_code_source;
 pub(crate) mod candidate_grid;
 pub(crate) mod candidate_nav;

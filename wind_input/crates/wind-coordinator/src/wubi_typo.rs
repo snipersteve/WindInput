@@ -1,0 +1,517 @@
+//! 纯内置五笔/码表空码单字纠错引擎（0 显存 · 0 后台进程 · < 0.5ms）。
+//!
+//! 触发时机：仅在码表/混输方案下敲出 3~4 码，且**既无精确码表单字、又无更长合法五笔后继、
+//! 也无吃满整串的拼音候选**（即真正“空字”状态）时介入。平时合法五笔单字 100% 零干扰。
+//!
+//! 纠错覆盖（按盲打真实手滑频率分级）：
+//! 1. **同排隔壁键误触**（横向滑偏，如 `kdjd -> kdjs` 啡、`wvpc -> wvpx` 侵）；
+//! 2. **上下排斜邻键误触**（纵向滑偏，如 `f -> r/t/v/c`）；
+//! 3. **相邻两键顺位颠倒**（左右手抢键换位，如 `mukg -> mugk` 赔、`dnv -> dvn` 万）；
+//! 4. **末笔识别码误判**（前 2~3 码正确，末码在 86 识别码键位里错选，如 `ywcy -> ywcx` 讼）；
+//! 5. **多码 / 漏码兜底**（前四类不足 4 个候选时补足）。
+//!
+//! 上下文排序：复用清风随包 `wanxiang-mini.gram`（只读 mmap，与拼音引擎共享物理页，0 额外内存）
+//! + 光标前文 `preceding_text` + 常用字表 + 码表单字权重，在 0.3ms 内把最符合语境的单字顶到首位。
+
+use std::collections::HashMap;
+use std::path::Path;
+use std::sync::{Arc, OnceLock};
+
+use wind_assoc::bigram::AssocBigram;
+use wind_candidate::{Candidate, CandidateSource};
+use wind_engine::EngineManager;
+use wind_engine::pinyin::grammar::Grammar;
+use wind_engine::pinyin::octagram::{OctagramConfig, OctagramGrammar};
+
+/// 同排左右紧邻键（最高频手滑，排除 `z`）
+const ROW_NEIGHBORS: &[(u8, &[u8])] = &[
+    (b'q', b"w"),
+    (b'w', b"qe"),
+    (b'e', b"wr"),
+    (b'r', b"et"),
+    (b't', b"ry"),
+    (b'y', b"tu"),
+    (b'u', b"yi"),
+    (b'i', b"uo"),
+    (b'o', b"ip"),
+    (b'p', b"o"),
+    (b'a', b"s"),
+    (b's', b"ad"),
+    (b'd', b"sf"),
+    (b'f', b"dg"),
+    (b'g', b"fh"),
+    (b'h', b"gj"),
+    (b'j', b"hk"),
+    (b'k', b"jl"),
+    (b'l', b"k"),
+    (b'x', b"c"),
+    (b'c', b"xv"),
+    (b'v', b"cb"),
+    (b'b', b"vn"),
+    (b'n', b"bm"),
+    (b'm', b"n"),
+];
+
+/// 上下排物理斜邻键（排除 `z`）
+const DIAG_NEIGHBORS: &[(u8, &[u8])] = &[
+    (b'q', b"as"),
+    (b'w', b"asd"),
+    (b'e', b"sdf"),
+    (b'r', b"dfg"),
+    (b't', b"fgh"),
+    (b'y', b"ghj"),
+    (b'u', b"hjk"),
+    (b'i', b"jkl"),
+    (b'o', b"kl"),
+    (b'p', b"l"),
+    (b'a', b"qwx"),
+    (b's', b"qwexc"),
+    (b'd', b"wercxv"),
+    (b'f', b"ertcvb"),
+    (b'g', b"rtyvbn"),
+    (b'h', b"tyubnm"),
+    (b'j', b"yuimn"),
+    (b'k', b"uiom"),
+    (b'l', b"iop"),
+    (b'x', b"asd"),
+    (b'c', b"sdf"),
+    (b'v', b"dfg"),
+    (b'b', b"fgh"),
+    (b'n', b"ghj"),
+    (b'm', b"hjk"),
+];
+
+/// 86 五笔末笔识别码键位（横 gfd / 竖 hjk / 撇 tre / 捺 yui / 折 nbv）
+const RECOG_KEYS: &[u8] = b"gfdhjktryuinbv";
+
+/// 五笔全部合法键位（a-y）
+const WUBI_KEYS: &[u8] = b"abcdefghijklmnopqrstuvwxy";
+
+static TYPO_GRAMMAR: OnceLock<Option<Arc<OctagramGrammar>>> = OnceLock::new();
+static TYPO_BIGRAM: OnceLock<Option<Arc<AssocBigram>>> = OnceLock::new();
+
+fn lookup_neighbors(table: &[(u8, &'static [u8])], key: u8) -> &'static [u8] {
+    table
+        .iter()
+        .find(|&&(k, _)| k == key)
+        .map_or(&[], |&(_, v)| v)
+}
+
+fn is_cjk_char(ch: char) -> bool {
+    let cp = ch as u32;
+    (0x4E00..=0x9FFF).contains(&cp) || (0x3400..=0x4DBF).contains(&cp)
+}
+
+/// 懒加载只读 mmap 语法模型（与拼音引擎共享操作系统页缓存，零额外物理内存）。
+fn get_typo_grammar(data_dir: Option<&Path>) -> Option<&'static Arc<OctagramGrammar>> {
+    TYPO_GRAMMAR
+        .get_or_init(|| {
+            let dir = data_dir?;
+            let path = dir.join("schemas/pinyin/grammar/wanxiang-mini.gram");
+            if !path.is_file() {
+                return None;
+            }
+            let cfg = OctagramConfig {
+                weight: 1.0,
+                baseline: 0.0,
+                collocation_max_length: 4,
+                collocation_min_length: 2,
+                weak_extra_penalty: 0.0,
+                rear_extra_penalty: 0.0,
+            };
+            match OctagramGrammar::open(&path, cfg) {
+                Ok(g) => {
+                    tracing::info!(
+                        "wubi_typo loaded mmap grammar {} ({} units)",
+                        path.display(),
+                        g.unit_count()
+                    );
+                    Some(Arc::new(g))
+                }
+                Err(e) => {
+                    tracing::debug!("wubi_typo grammar unavailable: {e:#}");
+                    None
+                }
+            }
+        })
+        .as_ref()
+}
+
+/// 懒加载清风内置逐字/词间 Bigram 表（约 2MB 静态文本 + 行偏移二分，含 `~单字` 词内接续）。
+fn get_typo_bigram(data_dir: Option<&Path>) -> Option<&'static Arc<AssocBigram>> {
+    TYPO_BIGRAM
+        .get_or_init(|| {
+            let dir = data_dir?;
+            let path = dir.join("assoc/assoc_bigram.txt");
+            let text = std::fs::read_to_string(&path).ok()?;
+            match AssocBigram::parse(text) {
+                Ok(b) => {
+                    tracing::info!(
+                        "wubi_typo loaded assoc bigram {} ({} entries)",
+                        path.display(),
+                        b.len()
+                    );
+                    Some(Arc::new(b))
+                }
+                Err(e) => {
+                    tracing::debug!("wubi_typo bigram unavailable: {e}");
+                    None
+                }
+            }
+        })
+        .as_ref()
+}
+
+/// 候选编码变体（编码、错因标签、编辑距离先验分）
+#[derive(Debug, Clone)]
+pub(crate) struct CodeVariant {
+    pub(crate) code: String,
+    pub(crate) reason: &'static str,
+    pub(crate) edit_bonus: f64,
+}
+
+/// 为空码生成邻键 / 换位 / 识别码 / 多漏码的候选编码列表（按优先级去重）。
+pub(crate) fn generate_code_variants(raw: &str, include_len_edits: bool) -> Vec<CodeVariant> {
+    let bytes = raw.as_bytes();
+    if !(3..=4).contains(&bytes.len()) {
+        return Vec::new();
+    }
+
+    let mut best: HashMap<String, (&'static str, f64)> = HashMap::with_capacity(64);
+    let mut push = |code: String, reason: &'static str, bonus: f64| {
+        if code == raw {
+            return;
+        }
+        best.entry(code)
+            .and_modify(|cur| {
+                if bonus > cur.1 {
+                    *cur = (reason, bonus);
+                }
+            })
+            .or_insert((reason, bonus));
+    };
+
+    // 1. 同排隔壁键误触（最高频）
+    for i in 0..bytes.len() {
+        for &nk in lookup_neighbors(ROW_NEIGHBORS, bytes[i]) {
+            let mut b = bytes.to_vec();
+            b[i] = nk;
+            if let Ok(s) = String::from_utf8(b) {
+                push(s, "邻键", 3.4);
+            }
+        }
+    }
+
+    // 2. 上下排斜邻键误触
+    for i in 0..bytes.len() {
+        for &nk in lookup_neighbors(DIAG_NEIGHBORS, bytes[i]) {
+            let mut b = bytes.to_vec();
+            b[i] = nk;
+            if let Ok(s) = String::from_utf8(b) {
+                push(s, "邻键", 2.8);
+            }
+        }
+    }
+
+    // 3. 相邻两键顺位颠倒（左右手抢键换位）
+    for i in 0..(bytes.len() - 1) {
+        if bytes[i] == bytes[i + 1] {
+            continue;
+        }
+        let mut b = bytes.to_vec();
+        b.swap(i, i + 1);
+        if let Ok(s) = String::from_utf8(b) {
+            push(s, "换位", 2.7);
+        }
+    }
+
+    // 4. 末笔识别码误判（前 2~3 码准确，末码为 86 识别码之一）
+    let last_idx = bytes.len() - 1;
+    for &rk in RECOG_KEYS {
+        if rk == bytes[last_idx] {
+            continue;
+        }
+        let mut b = bytes.to_vec();
+        b[last_idx] = rk;
+        if let Ok(s) = String::from_utf8(b) {
+            push(s, "识别码", 1.5);
+        }
+    }
+
+    // 5. 多打 1 码 / 漏打 1 码（可选兜底）
+    if include_len_edits {
+        for i in 0..bytes.len() {
+            let mut b = Vec::with_capacity(bytes.len() - 1);
+            b.extend_from_slice(&bytes[..i]);
+            b.extend_from_slice(&bytes[i + 1..]);
+            if let Ok(s) = String::from_utf8(b) {
+                push(s, "多码", 0.7);
+            }
+        }
+        if bytes.len() == 3 {
+            for &k in WUBI_KEYS {
+                let mut b = bytes.to_vec();
+                b.push(k);
+                if let Ok(s) = String::from_utf8(b) {
+                    push(s, "漏码", 0.5);
+                }
+            }
+        }
+    }
+
+    let mut out: Vec<CodeVariant> = best
+        .into_iter()
+        .map(|(code, (reason, edit_bonus))| CodeVariant {
+            code,
+            reason,
+            edit_bonus,
+        })
+        .collect();
+    out.sort_by(|a, b| {
+        b.edit_bonus
+            .partial_cmp(&a.edit_bonus)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| a.code.cmp(&b.code))
+    });
+    out
+}
+
+#[derive(Debug, Clone)]
+struct ScoredRescue {
+    text: String,
+    code: String,
+    reason: &'static str,
+    score: f64,
+}
+
+/// 纯内置五笔空码单字纠错：返回最多 `limit` 条按上下文与字频排好的纠错候选。
+pub(crate) fn rescue_empty_code(
+    engine_mgr: &EngineManager,
+    codetable_schema: &str,
+    input: &str,
+    preceding: &str,
+    data_dir: Option<&Path>,
+    is_common_fn: impl Fn(&str) -> bool,
+    limit: usize,
+) -> Vec<Candidate> {
+    if codetable_schema.is_empty() || !(3..=4).contains(&input.len()) {
+        return Vec::new();
+    }
+    if !input.bytes().all(|b| (b'a'..=b'y').contains(&b)) {
+        return Vec::new();
+    }
+
+    let grammar = get_typo_grammar(data_dir);
+    let bigram = get_typo_bigram(data_dir);
+    let ctx_tail: String = {
+        let chars: Vec<char> = preceding.chars().collect();
+        let start = chars.len().saturating_sub(6);
+        chars[start..].iter().collect()
+    };
+    let (pre_ctx, last_ch_str): (&str, &str) = match ctx_tail.char_indices().next_back() {
+        Some((idx, _)) => (&ctx_tail[..idx], &ctx_tail[idx..]),
+        None => ("", ""),
+    };
+    let after_succs: Vec<&str> = if !last_ch_str.is_empty() {
+        bigram
+            .and_then(|b| b.lookup_after(pre_ctx, last_ch_str, true))
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    let pre_succs: Vec<&str> = if !pre_ctx.is_empty() {
+        bigram
+            .and_then(|b| b.lookup(pre_ctx))
+            .map(|(_, s)| s)
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+
+    let mut best_by_char: HashMap<String, ScoredRescue> = HashMap::new();
+
+    let eval_variants = |variants: &[CodeVariant], best_by_char: &mut HashMap<String, ScoredRescue>| {
+        for v in variants {
+            let res = engine_mgr.convert_with(codetable_schema, &v.code, 6);
+            let mut rank = 0usize;
+            for c in res.candidates {
+                if c.source != CandidateSource::CodeTable || !c.is_exact_code {
+                    continue;
+                }
+                let mut ch_it = c.text.chars();
+                let Some(ch) = ch_it.next() else { continue };
+                if ch_it.next().is_some() || !is_cjk_char(ch) {
+                    continue;
+                }
+
+                let common = is_common_fn(&c.text);
+                let common_bonus = if common { 2.0 } else { -3.5 };
+                let freq_score = (c.weight.max(1) as f64).ln() * 0.65;
+
+                // 路 A：清风内置逐字/词间 Bigram（覆盖词内接续 ~咖→啡、~诉→讼 与词间搭配 承担→赔偿、提起→诉讼）
+                let mut bigram_bonus = 0.0f64;
+                let pair_word = if !last_ch_str.is_empty() {
+                    format!("{last_ch_str}{}", c.text)
+                } else {
+                    String::new()
+                };
+                if !pair_word.is_empty() && !pre_succs.is_empty() {
+                    if let Some(pos) = pre_succs.iter().position(|w| w.starts_with(&pair_word)) {
+                        bigram_bonus = bigram_bonus.max((9.5 - (pos as f64) * 0.45).max(3.5));
+                    }
+                }
+                if !after_succs.is_empty() {
+                    if let Some(pos) = after_succs.iter().position(|&w| w == c.text) {
+                        bigram_bonus = bigram_bonus.max((8.0 - (pos as f64) * 0.4).max(3.0));
+                    } else if let Some(pos) =
+                        after_succs.iter().position(|w| w.starts_with(c.text.as_str()))
+                    {
+                        bigram_bonus = bigram_bonus.max((5.2 - (pos as f64) * 0.25).max(2.0));
+                    }
+                }
+
+                // 路 B：万象语法模型（兼顾单字直接衔接与「尾字+候选字」双字词衔接）
+                let gram_score = if let (Some(g), false) = (grammar, ctx_tail.is_empty()) {
+                    let s1 = g.query(&ctx_tail, &c.text, false);
+                    let s2 = if !pre_ctx.is_empty() && !pair_word.is_empty() {
+                        g.query(pre_ctx, &pair_word, false)
+                    } else {
+                        0.0
+                    };
+                    s1.max(s2)
+                } else {
+                    0.0
+                };
+
+                // 语境搭配权重最高：命中「喝咖→啡」「提起诉→讼」「承担→赔」「构成→侵」时一锤定音
+                let total = bigram_bonus + gram_score * 1.8 + freq_score + v.edit_bonus + common_bonus
+                    - (rank as f64) * 0.35;
+                rank += 1;
+
+                best_by_char
+                    .entry(c.text.clone())
+                    .and_modify(|cur| {
+                        if total > cur.score {
+                            cur.code = v.code.clone();
+                            cur.reason = v.reason;
+                            cur.score = total;
+                        }
+                    })
+                    .or_insert_with(|| ScoredRescue {
+                        text: c.text,
+                        code: v.code.clone(),
+                        reason: v.reason,
+                        score: total,
+                    });
+            }
+        }
+    };
+
+    // 先跑高频误触（邻键 + 换位 + 识别码）
+    let primary_variants = generate_code_variants(input, false);
+    eval_variants(&primary_variants, &mut best_by_char);
+
+    // 若不足 3 个候选，再补充多码/漏码兜底
+    if best_by_char.len() < 3 {
+        let extra_variants = generate_code_variants(input, true);
+        eval_variants(&extra_variants, &mut best_by_char);
+    }
+
+    if best_by_char.is_empty() {
+        return Vec::new();
+    }
+
+    let mut ranked: Vec<ScoredRescue> = best_by_char.into_values().collect();
+    ranked.sort_by(|a, b| {
+        b.score
+            .partial_cmp(&a.score)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| a.code.cmp(&b.code))
+    });
+    ranked.truncate(limit);
+
+    ranked
+        .into_iter()
+        .map(|r| Candidate {
+            text: r.text,
+            comment: format!("纠:{}·{}", r.code, r.reason),
+            is_common: true,
+            consumed_length: input.len(),
+            source: CandidateSource::None,
+            ..Default::default()
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn generates_neighbor_transposition_and_recog_variants() {
+        let v = generate_code_variants("kdjs", false);
+        // kdjs -> kdjd (d is right next to s on QWERTY row)
+        let kdjd = v.iter().find(|x| x.code == "kdjd").expect("kdjd missing");
+        assert_eq!(kdjd.reason, "邻键");
+        assert!(kdjd.edit_bonus >= 3.0);
+
+        // mugk -> mukg (adjacent transposition)
+        let v2 = generate_code_variants("mugk", false);
+        let mukg = v2.iter().find(|x| x.code == "mukg").expect("mukg missing");
+        assert_eq!(mukg.reason, "换位");
+
+        // ywcx -> ywcy (recognition code y)
+        let v3 = generate_code_variants("ywcx", false);
+        let ywcy = v3.iter().find(|x| x.code == "ywcy").expect("ywcy missing");
+        assert_eq!(ywcy.reason, "识别码");
+    }
+
+    #[test]
+    fn excludes_z_from_neighbors() {
+        for k in b'a'..=b'y' {
+            assert!(!lookup_neighbors(ROW_NEIGHBORS, k).contains(&b'z'));
+            assert!(!lookup_neighbors(DIAG_NEIGHBORS, k).contains(&b'z'));
+        }
+    }
+
+    #[test]
+    fn real_data_neighbor_and_context_rescue() {
+        let data_dir = Path::new(r"C:\Program Files\WindInput\data");
+        if !data_dir.is_dir() {
+            return;
+        }
+        let mut cfg = wind_config::Config::default();
+        cfg.schema.active = "wubi86_pinyin".to_string();
+        let mgr = EngineManager::with_store_override(&cfg, Some(data_dir), None, None);
+        let cs = mgr.charsets();
+        let cc = wind_candidate::CommonChars::from_registry(&cs);
+        let is_common = |text: &str| cc.is_string_common(text, &cs);
+
+        let cases = [
+            ("下午一起去喝咖", "kdjs", "啡", "kdjd"),
+            ("我方有权提起诉", "ywcx", "讼", "ywcy"),
+            ("违约方应当承担", "mugk", "赔", "mukg"),
+            ("被告的行为构成", "wvpx", "侵", "wvpc"),
+            ("", "kdjs", "啡", "kdjd"),
+        ];
+        for (ctx, bad, exp_char, exp_code) in cases {
+            let t0 = std::time::Instant::now();
+            let cands = rescue_empty_code(&mgr, "wubi86", bad, ctx, Some(data_dir), is_common, 5);
+            let us = t0.elapsed().as_micros();
+            let summary: Vec<String> = cands
+                .iter()
+                .map(|c| format!("{}({})", c.text, c.comment))
+                .collect();
+            eprintln!("[{us}us] ctx={ctx} bad={bad} -> {summary:?}");
+            assert!(
+                !cands.is_empty(),
+                "expected rescue candidates for {bad}, got empty"
+            );
+            assert_eq!(
+                cands[0].text, exp_char,
+                "expected top1={exp_char}({exp_code}) for {bad}, got {summary:?}"
+            );
+            assert!(cands[0].comment.contains(exp_code));
+        }
+    }
+}

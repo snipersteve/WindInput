@@ -1521,7 +1521,10 @@ impl crate::coordinator::Coordinator {
         reverse: &wind_reverse::ReverseLookup,
         dict_schema: &str,
     ) -> StyledText {
-        if c.comment.starts_with("AI:") || c.comment.starts_with("AI·") {
+        if c.comment.starts_with("AI:")
+            || c.comment.starts_with("AI·")
+            || c.comment.starts_with("纠:")
+        {
             let mut st = StyledText::new();
             st.push(&c.comment, &SpanStyle::default());
             return st;
@@ -1541,7 +1544,10 @@ impl crate::coordinator::Coordinator {
         reverse: &wind_reverse::ReverseLookup,
         dict_schema: &str,
     ) -> (StyledText, StyledText) {
-        if c.comment.starts_with("AI:") || c.comment.starts_with("AI·") {
+        if c.comment.starts_with("AI:")
+            || c.comment.starts_with("AI·")
+            || c.comment.starts_with("纠:")
+        {
             let mut st = StyledText::new();
             st.push(&c.comment, &SpanStyle::default());
             return (StyledText::default(), st);

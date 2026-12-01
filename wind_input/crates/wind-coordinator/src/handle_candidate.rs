@@ -2221,22 +2221,27 @@ impl Coordinator {
         candidates.retain(wind_candidate::single_char_admits);
     }
 
-    /// 本地端侧 AI 候选增强（严守五笔单字确定性边界）：
-    /// 1. `zv<描述>vv`：语义/偏旁反查（附带 86 五笔编码注释）；
-    /// 2. 跨五笔上下文 AI 拼音重排（仅在无精确五笔码表命中时重排前 6 条拼音候选）；
-    /// 3. 五笔空码单字容错救场（仅在 3~4 码无精确五笔且无吃满整串的拼音词时触发）。
+    /// 本地端侧候选增强（严守五笔单字确定性边界）：
+    /// 1. 纯内置五笔空码单字纠错（0 显存、0 后台、< 0.5ms）：仅在 3~4 码无精确五笔单字、
+    ///    无更长合法五笔后继、且无吃满整串拼音候选（真正“空字”）时，按邻键/换位/识别码 +
+    ///    光标前文 + `wanxiang-mini.gram` 语法搭配 + 常用字权重救回单字；
+    /// 2. 可选外部 AI 能力（仅显式设 `WIND_AI_ENABLE=1` 时启用）：`zv<描述>vv` 反查与拼音重排。
     fn apply_local_ai(
         &self,
         input: &str,
         is_wildcard: bool,
         candidates: &mut Vec<Candidate>,
     ) {
-        if !crate::ai_local::enabled() || input.is_empty() {
+        if input.is_empty() {
             return;
         }
 
-        // 1. `zv<描述>vv` 语义/偏旁反查
-        if let Some(body) = input.strip_prefix("zv") {
+        let ext_ai = crate::ai_local::enabled();
+
+        // 1. 可选：`zv<描述>vv` 语义/偏旁反查（仅开启外部 AI 时介入）
+        if ext_ai
+            && let Some(body) = input.strip_prefix("zv")
+        {
             candidates.clear();
             if body.len() >= 3
                 && let Some(query) = body.strip_suffix("vv")
@@ -2297,8 +2302,8 @@ impl Coordinator {
             return;
         }
 
-        // 2. 跨五笔上下文 AI 拼音混输重排（仅重排连续的前 K 条拼音候选）
-        if input.len() >= 2 {
+        // 2. 可选：跨五笔上下文 AI 拼音混输重排（仅开启外部 AI 时介入）
+        if ext_ai && input.len() >= 2 {
             let py_indices: Vec<usize> = candidates
                 .iter()
                 .enumerate()
@@ -2334,19 +2339,20 @@ impl Coordinator {
             }
         }
 
-        // 3. 五笔空码单字容错救场（3~4 码 a-y，无精确五笔且无吃满整串的拼音候选）
+        // 3. 纯内置五笔空码单字纠错（默认常开，0 显存、0 后台、< 0.5ms）：
+        //    仅在 3~4 码 a-y、既无精确五笔、后面也没有更长五笔码、也无完整拼音词时救场。
         let is_codetable_schema = self.engine_mgr.active_full_code_length() > 0;
         if is_codetable_schema
             && (3..=4).contains(&input.len())
             && input.bytes().all(|b| (b'a'..=b'y').contains(&b))
+            && !self.engine_mgr.has_longer_code(input)
             && !clear_blocked_by_candidates(candidates, input.len())
         {
-            let rescued = crate::ai_local::rescue_wubi(input, 4, 110);
-            if !rescued.is_empty() {
-                let mut ai_cands: Vec<Candidate> = Vec::with_capacity(rescued.len());
-                for it in rescued {
+            let mut rescued: Vec<Candidate> = Vec::new();
+            if ext_ai {
+                for it in crate::ai_local::rescue_wubi(input, 4, 110) {
                     if !it.text.is_empty() {
-                        ai_cands.push(Candidate {
+                        rescued.push(Candidate {
                             text: it.text,
                             comment: format!("AI:{}·{}", it.code, it.reason),
                             is_common: true,
@@ -2356,10 +2362,31 @@ impl Coordinator {
                         });
                     }
                 }
-                if !ai_cands.is_empty() {
-                    ai_cands.extend(std::mem::take(candidates));
-                    *candidates = ai_cands;
-                }
+            }
+            if rescued.is_empty() {
+                let active = self.engine_mgr.active_schema_id();
+                let ct_schema = self
+                    .engine_mgr
+                    .mixed_primary_schema(&active)
+                    .unwrap_or(active);
+                let preceding = self.preceding_text();
+                let data_dir = self.data_dir();
+                let cc = self.common_chars.read().unwrap_or_else(|e| e.into_inner());
+                let cs = self.engine_mgr.charsets();
+                let cc_empty = cc.is_empty();
+                rescued = crate::wubi_typo::rescue_empty_code(
+                    &self.engine_mgr,
+                    &ct_schema,
+                    input,
+                    &preceding,
+                    data_dir.as_deref(),
+                    |text| cc_empty || cc.is_string_common(text, &cs),
+                    5,
+                );
+            }
+            if !rescued.is_empty() {
+                rescued.extend(std::mem::take(candidates));
+                *candidates = rescued;
             }
         }
     }

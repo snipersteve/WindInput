@@ -52,10 +52,11 @@ struct LookupResp {
     items: Vec<AiLookupItem>,
 }
 
-/// 全局总开关：默认开启；设置环境变量 `WIND_AI_DISABLE=1` 可瞬间静默关闭。
+/// 外部大模型 Daemon 总开关：默认关闭（纯内置纠错已零显存、零后台运行）；
+/// 仅当显式设置环境变量 `WIND_AI_ENABLE=1` 时启用外部 Named Pipe。
 pub(crate) fn enabled() -> bool {
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ENABLED.get_or_init(|| std::env::var("WIND_AI_DISABLE").as_deref() != Ok("1"))
+    *ENABLED.get_or_init(|| std::env::var("WIND_AI_ENABLE").as_deref() == Ok("1"))
 }
 
 #[cfg(windows)]
