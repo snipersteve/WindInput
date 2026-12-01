@@ -14,8 +14,8 @@
 //! + 光标前文 `preceding_text` + 常用字表 + 码表单字权重，在 0.3ms 内把最符合语境的单字顶到首位。
 
 use std::collections::HashMap;
-use std::path::Path;
-use std::sync::{Arc, OnceLock};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use wind_assoc::bigram::AssocBigram;
 use wind_candidate::{Candidate, CandidateSource};
@@ -87,7 +87,7 @@ const RECOG_KEYS: &[u8] = b"gfdhjktryuinbv";
 /// 五笔全部合法键位（a-y）
 const WUBI_KEYS: &[u8] = b"abcdefghijklmnopqrstuvwxy";
 
-static TYPO_GRAMMAR: OnceLock<Option<Arc<OctagramGrammar>>> = OnceLock::new();
+static TYPO_GRAMMAR: OnceLock<Mutex<Option<(PathBuf, Arc<OctagramGrammar>)>>> = OnceLock::new();
 static TYPO_BIGRAM: OnceLock<Option<Arc<AssocBigram>>> = OnceLock::new();
 
 fn lookup_neighbors(table: &[(u8, &'static [u8])], key: u8) -> &'static [u8] {
@@ -102,39 +102,62 @@ fn is_cjk_char(ch: char) -> bool {
     (0x4E00..=0x9FFF).contains(&cp) || (0x3400..=0x4DBF).contains(&cp)
 }
 
-/// 懒加载只读 mmap 语法模型（与拼音引擎共享操作系统页缓存，零额外物理内存）。
-fn get_typo_grammar(data_dir: Option<&Path>) -> Option<&'static Arc<OctagramGrammar>> {
-    TYPO_GRAMMAR
-        .get_or_init(|| {
-            let dir = data_dir?;
-            let path = dir.join("schemas/pinyin/grammar/wanxiang-mini.gram");
-            if !path.is_file() {
-                return None;
-            }
-            let cfg = OctagramConfig {
-                weight: 1.0,
-                baseline: 0.0,
-                collocation_max_length: 4,
-                collocation_min_length: 2,
-                weak_extra_penalty: 0.0,
-                rear_extra_penalty: 0.0,
-            };
-            match OctagramGrammar::open(&path, cfg) {
-                Ok(g) => {
-                    tracing::info!(
-                        "wubi_typo loaded mmap grammar {} ({} units)",
-                        path.display(),
-                        g.unit_count()
-                    );
-                    Some(Arc::new(g))
-                }
-                Err(e) => {
-                    tracing::debug!("wubi_typo grammar unavailable: {e:#}");
-                    None
-                }
-            }
-        })
-        .as_ref()
+/// 解析语法模型路径：优先使用配置指定的模型名，其次完整版 `wanxiang-lts-zh-hans.gram`，最后回退 `wanxiang-mini.gram`。
+fn resolve_grammar_path(data_dir: &Path, preferred_model: Option<&str>) -> Option<PathBuf> {
+    let gram_dir = data_dir.join("schemas/pinyin/grammar");
+    if let Some(name) = preferred_model.map(str::trim).filter(|s| !s.is_empty()) {
+        let p = gram_dir.join(name);
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    for fallback in ["wanxiang-lts-zh-hans.gram", "wanxiang-mini.gram"] {
+        let p = gram_dir.join(fallback);
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    None
+}
+
+/// 懒加载只读 mmap 语法模型（与拼音引擎共享操作系统页缓存，零额外物理内存；切换模型名时自动热换）。
+fn get_typo_grammar(
+    data_dir: Option<&Path>,
+    preferred_model: Option<&str>,
+) -> Option<Arc<OctagramGrammar>> {
+    let dir = data_dir?;
+    let path = resolve_grammar_path(dir, preferred_model)?;
+    let cell = TYPO_GRAMMAR.get_or_init(|| Mutex::new(None));
+    let mut guard = cell.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((cached_path, g)) = guard.as_ref() {
+        if *cached_path == path {
+            return Some(Arc::clone(g));
+        }
+    }
+    let cfg = OctagramConfig {
+        weight: 1.0,
+        baseline: 0.0,
+        collocation_max_length: 4,
+        collocation_min_length: 2,
+        weak_extra_penalty: 0.0,
+        rear_extra_penalty: 0.0,
+    };
+    match OctagramGrammar::open(&path, cfg) {
+        Ok(g) => {
+            tracing::info!(
+                "wubi_typo loaded mmap grammar {} ({} units)",
+                path.display(),
+                g.unit_count()
+            );
+            let arc = Arc::new(g);
+            *guard = Some((path, Arc::clone(&arc)));
+            Some(arc)
+        }
+        Err(e) => {
+            tracing::debug!("wubi_typo grammar unavailable ({}): {e:#}", path.display());
+            None
+        }
+    }
 }
 
 /// 懒加载清风内置逐字/词间 Bigram 表（约 2MB 静态文本 + 行偏移二分，含 `~单字` 词内接续）。
@@ -291,6 +314,7 @@ pub(crate) fn rescue_empty_code(
     input: &str,
     preceding: &str,
     data_dir: Option<&Path>,
+    grammar_model: Option<&str>,
     is_common_fn: impl Fn(&str) -> bool,
     limit: usize,
 ) -> Vec<Candidate> {
@@ -301,7 +325,8 @@ pub(crate) fn rescue_empty_code(
         return Vec::new();
     }
 
-    let grammar = get_typo_grammar(data_dir);
+    let grammar = get_typo_grammar(data_dir, grammar_model);
+    let grammar_ref = grammar.as_deref();
     let bigram = get_typo_bigram(data_dir);
     let ctx_tail: String = {
         let chars: Vec<char> = preceding.chars().collect();
@@ -371,7 +396,7 @@ pub(crate) fn rescue_empty_code(
                 }
 
                 // 路 B：万象语法模型（兼顾单字直接衔接与「尾字+候选字」双字词衔接）
-                let gram_score = if let (Some(g), false) = (grammar, ctx_tail.is_empty()) {
+                let gram_score = if let (Some(g), false) = (grammar_ref, ctx_tail.is_empty()) {
                     let s1 = g.query(&ctx_tail, &c.text, false);
                     let s2 = if !pre_ctx.is_empty() && !pair_word.is_empty() {
                         g.query(pre_ctx, &pair_word, false)
@@ -476,7 +501,17 @@ mod tests {
 
     #[test]
     fn real_data_neighbor_and_context_rescue() {
-        let data_dir = Path::new(r"C:\Program Files\WindInput\data");
+        let data_dir = {
+            let portable = Path::new(r"D:\git\WindInput-Portable\WindInput-0.134.0\data");
+            if portable
+                .join("schemas/pinyin/grammar/wanxiang-lts-zh-hans.gram")
+                .is_file()
+            {
+                portable
+            } else {
+                Path::new(r"C:\Program Files\WindInput\data")
+            }
+        };
         if !data_dir.is_dir() {
             return;
         }
@@ -496,7 +531,16 @@ mod tests {
         ];
         for (ctx, bad, exp_char, exp_code) in cases {
             let t0 = std::time::Instant::now();
-            let cands = rescue_empty_code(&mgr, "wubi86", bad, ctx, Some(data_dir), is_common, 5);
+            let cands = rescue_empty_code(
+                &mgr,
+                "wubi86",
+                bad,
+                ctx,
+                Some(data_dir),
+                Some("wanxiang-lts-zh-hans.gram"),
+                is_common,
+                5,
+            );
             let us = t0.elapsed().as_micros();
             let summary: Vec<String> = cands
                 .iter()

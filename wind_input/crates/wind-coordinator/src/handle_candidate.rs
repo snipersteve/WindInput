@@ -2371,6 +2371,7 @@ impl Coordinator {
                     .unwrap_or(active);
                 let preceding = self.preceding_text();
                 let data_dir = self.data_dir();
+                let gram_model = self.rt().config.schema.pinyin.grammar.model.clone();
                 let cc = self.common_chars.read().unwrap_or_else(|e| e.into_inner());
                 let cs = self.engine_mgr.charsets();
                 let cc_empty = cc.is_empty();
@@ -2380,6 +2381,7 @@ impl Coordinator {
                     input,
                     &preceding,
                     data_dir.as_deref(),
+                    Some(gram_model.as_str()),
                     |text| cc_empty || cc.is_string_common(text, &cs),
                     5,
                 );
