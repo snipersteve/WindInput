@@ -700,9 +700,31 @@ impl Coordinator {
             let owner = schema_override
                 .map(str::to_string)
                 .unwrap_or_else(|| self.engine_mgr.active_schema_id());
+            let is_mixed =
+                self.engine_mgr.schema_engine_type(&owner).as_deref() == Some("mixed");
+            // 混输方案按候选来源读取对应子方案的调频开关（码表→主方案 wubi86，拼音→次方案 pinyin），
+            // 允许「五笔静态固定 + 拼音独立开启词频学习」共存；同时兼容「主方案开启时拼音跟随」。
+            let ct_settings = if is_mixed {
+                let ct_id = self
+                    .engine_mgr
+                    .mixed_primary_schema(&owner)
+                    .unwrap_or_else(|| owner.clone());
+                self.engine_mgr.freq_settings_for(&ct_id)
+            } else {
+                self.engine_mgr.freq_settings_for(&owner)
+            };
+            let settings = if is_mixed && source == CandidateSource::Pinyin {
+                let py_id = self
+                    .engine_mgr
+                    .mixed_secondary_schema(&owner)
+                    .unwrap_or_else(|| owner.clone());
+                let py_s = self.engine_mgr.freq_settings_for(&py_id);
+                if py_s.records() { py_s } else { ct_settings }
+            } else {
+                ct_settings
+            };
             // 未开自动调频则不记，除非开了「只记次数」`record_always`。读端仍只认 `enabled`，
             // 见 `FreqSettings::records`。
-            let settings = self.engine_mgr.freq_settings_for(&owner);
             if !settings.records() {
                 return None;
             }
@@ -876,12 +898,34 @@ impl Coordinator {
         let active = schema_override
             .map(str::to_string)
             .unwrap_or_else(|| self.engine_mgr.active_schema_id());
+        // 非混输单次折叠归属；混输预解析两个子方案归属 id 与各自调频开关，实现
+        // 「五笔静态固定 + 拼音独立调频」或各自独立开关。
+        let is_mixed = self.engine_mgr.schema_engine_type(&active).as_deref() == Some("mixed");
         let settings = self.engine_mgr.freq_settings_for(&active);
-        if !settings.enabled {
+        let (ct_settings, py_settings) = if is_mixed {
+            let ct = self
+                .engine_mgr
+                .mixed_primary_schema(&active)
+                .map(|s| self.engine_mgr.freq_settings_for(&s))
+                .unwrap_or_else(|| settings.clone());
+            let py = self
+                .engine_mgr
+                .mixed_secondary_schema(&active)
+                .map(|s| self.engine_mgr.freq_settings_for(&s));
+            (ct, py)
+        } else {
+            (settings.clone(), None)
+        };
+        let ct_enabled = if is_mixed {
+            ct_settings.enabled
+        } else {
+            settings.enabled
+        };
+        let py_enabled =
+            is_mixed && (ct_enabled || py_settings.as_ref().is_some_and(|s| s.enabled));
+        if !ct_enabled && !py_enabled {
             return;
         }
-        // 非混输单次折叠归属；混输预解析两个子方案归属 id，循环内按候选来源选用。
-        let is_mixed = self.engine_mgr.schema_engine_type(&active).as_deref() == Some("mixed");
         let schema = self.engine_mgr.data_schema_id(&active); // 非混输：拼音族折叠到 "pinyin"
         let (ct_id, py_id) = if is_mixed {
             (
@@ -924,14 +968,14 @@ impl Coordinator {
             if !step_only && !consumes_all_of(c) {
                 continue;
             }
-            // 混输按候选来源读子方案键空间（无法归因跳过）；非混输用统一 schema。
+            // 混输按候选来源读子方案键空间（各自遵守子方案调频开关）；非混输用统一 schema。
             let sid: &str = if is_mixed {
                 match c.source {
-                    CandidateSource::CodeTable => match ct_id.as_deref() {
+                    CandidateSource::CodeTable if ct_enabled => match ct_id.as_deref() {
                         Some(v) => v,
                         None => continue,
                     },
-                    CandidateSource::Pinyin => match py_id.as_deref() {
+                    CandidateSource::Pinyin if py_enabled => match py_id.as_deref() {
                         Some(v) => v,
                         None => continue,
                     },
@@ -963,6 +1007,37 @@ impl Coordinator {
         }
         // 词频重排的模型在引擎侧纯函数里，这里只取记录、按方案分流。
         //
+        // 混输且「码表固定 + 拼音开调频」：仅在拼音候选子序列内部做正宗拼音位置提升，
+        // 按原下标精准回填——数学级保证五笔单字位置 100% 纹丝不动、拼音词绝不越级抢前。
+        if is_mixed && !ct_enabled && py_enabled {
+            let py_indices: Vec<usize> = candidates
+                .iter()
+                .enumerate()
+                .filter_map(|(i, c)| (c.source == CandidateSource::Pinyin).then_some(i))
+                .collect();
+            if py_indices.len() >= 2 {
+                let mut py_cands: Vec<Candidate> = py_indices
+                    .iter()
+                    .map(|&i| candidates[i].clone())
+                    .collect();
+                let profile = self.engine_mgr.pinyin_freq_profile();
+                let promote_prefix = py_settings
+                    .as_ref()
+                    .map_or(settings.promote_prefix, |s| s.promote_prefix);
+                wind_engine::freq_rerank::rerank_pinyin_positional(
+                    &mut py_cands,
+                    &recs,
+                    now_unix_secs(),
+                    profile,
+                    promote_prefix,
+                    input_len,
+                );
+                for (slot, cand) in py_indices.into_iter().zip(py_cands) {
+                    candidates[slot] = cand;
+                }
+            }
+            return;
+        }
         // 判据必须问归属方案（`is_pinyin_of(&active)`），不是活跃引擎：`freq_settings_for` 的拼音
         // 分支返回的 `strategy` / `protect` 只是占位值。临拼 / mix 的拼音段若在五笔主方案下走进
         // 码表分支，会拿到不衰减的布尔 used-first，`promote_prefix` 的防线也随之失效。

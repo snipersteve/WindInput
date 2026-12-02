@@ -645,4 +645,126 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn e2e_mixed_pinyin_freq_enabled_while_wubi_fixed() {
+        use crate::coordinator::Coordinator;
+        use wind_bridge::handler::{KeyEventData, MessageHandler};
+        use wind_ipc::protocol::EVENT_KEY_DOWN;
+        use wind_store::Store;
+
+        let data_dir = Path::new(r"C:\Program Files\WindInput\data");
+        if !data_dir.is_dir() {
+            return;
+        }
+        let db_path = std::env::temp_dir().join(format!(
+            "wind_mixed_py_freq_{}.redb",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&db_path);
+        let store = Arc::new(Store::open(&db_path).expect("open temp store"));
+
+        let mut cfg = wind_config::Config::default();
+        cfg.schema.available = vec!["wubi86_pinyin".into()];
+        cfg.schema.active = "wubi86_pinyin".into();
+        cfg.input.default.chinese_mode = true;
+        cfg.schema.codetable.single_char = true;
+        cfg.schema.codetable.frequency.enabled = false;
+        cfg.schema.pinyin.single_char = false;
+        cfg.schema.pinyin.frequency.enabled = true;
+
+        let coord = Coordinator::new_headless_with_store(cfg, Some(data_dir), Arc::clone(&store));
+        let send_vk = |vk: u32| {
+            coord.handle_key_event(&KeyEventData {
+                key_code: vk,
+                scan_code: 0,
+                modifiers: 0,
+                event_type: EVENT_KEY_DOWN,
+                toggles: 0,
+                event_seq: 0,
+                prev_char: 0,
+                seq_char: 0,
+            })
+        };
+        let type_str = |s: &str| {
+            for ch in s.chars() {
+                send_vk(ch.to_ascii_uppercase() as u32);
+            }
+        };
+
+        // 1. 五笔选非首位字：不记频、不调序（100% 静态固定）
+        type_str("ww");
+        let (wb0, wb1) = {
+            let st = coord.state.lock().unwrap();
+            assert!(st.candidates.len() >= 2);
+            (st.candidates[0].text.clone(), st.candidates[1].text.clone())
+        };
+        send_vk(b'2' as u32); // 选第 2 个五笔单字
+        assert!(
+            store.get_freq("wubi86", "ww", &wb1).unwrap().is_none(),
+            "wubi86 frequency must stay disabled"
+        );
+        type_str("ww");
+        {
+            let st = coord.state.lock().unwrap();
+            assert_eq!(st.candidates[0].text, wb0, "wubi86 top1 must stay fixed");
+            assert_eq!(st.candidates[1].text, wb1, "wubi86 top2 must stay fixed");
+        }
+        send_vk(0x1B); // ESC 清空
+
+        // 2. 拼音+五笔同码 `an`：多次选靠后的拼音词，拼音内部位次上升，但五笔首位「世」纹丝不动
+        type_str("an");
+        let (first_wb, target_py, orig_idx) = {
+            let st = coord.state.lock().unwrap();
+            let first = st.candidates[0].clone();
+            assert_eq!(first.source, CandidateSource::CodeTable);
+            let (idx, c) = st
+                .candidates
+                .iter()
+                .enumerate()
+                .filter(|(_, c)| c.source == CandidateSource::Pinyin)
+                .nth(4)
+                .expect("need >=5 pinyin candidates for `an`");
+            (first.text.clone(), c.text.clone(), idx)
+        };
+        send_vk(0x1B);
+        // 连续选 3 次该拼音候选
+        for _ in 0..3 {
+            type_str("an");
+            let cur_idx = {
+                let st = coord.state.lock().unwrap();
+                st.candidates
+                    .iter()
+                    .position(|c| c.text == target_py && c.source == CandidateSource::Pinyin)
+                    .expect("target_py missing")
+            };
+            assert!(cur_idx < 9);
+            send_vk((b'1' as u32) + (cur_idx as u32));
+        }
+        let rec = store
+            .get_freq("pinyin", "an", &target_py)
+            .unwrap()
+            .expect("pinyin freq must be recorded in `pinyin` bucket");
+        assert!(rec.count >= 3);
+
+        type_str("an");
+        {
+            let st = coord.state.lock().unwrap();
+            assert_eq!(
+                st.candidates[0].text, first_wb,
+                "wubi86 top1 must never be overtaken by pinyin freq"
+            );
+            let new_idx = st
+                .candidates
+                .iter()
+                .position(|c| c.text == target_py && c.source == CandidateSource::Pinyin)
+                .expect("target_py missing after rerank");
+            eprintln!("mixed `an`: wb_top={first_wb}, py `{target_py}` moved {orig_idx} -> {new_idx} (count={})", rec.count);
+            assert!(
+                new_idx < orig_idx,
+                "pinyin candidate `{target_py}` should move up from {orig_idx}, got {new_idx}"
+            );
+        }
+        let _ = std::fs::remove_file(&db_path);
+    }
 }
